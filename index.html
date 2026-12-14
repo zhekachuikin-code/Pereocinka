@@ -411,7 +411,7 @@ body.locked .app{display:none;}
       <div class="brand-mark">П</div>
       <div class="brand-text">
         <h1>Переоцінка</h1>
-        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.5 · 10.11.2026</p>
+        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.6 · 14.12.2026 · пробна</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -492,6 +492,10 @@ body.locked .app{display:none;}
           <input type="file" id="importSuppliersFile" accept=".json,.xlsx" style="display:none;">
         </div>
         <div id="supplierHint" style="font-size:11.5px;color:var(--text-dim);margin-top:7px;"></div>
+        <label id="replaceWrap" style="display:none;align-items:center;gap:8px;margin-top:9px;font-size:12.5px;color:var(--text-muted);cursor:pointer;">
+          <input type="checkbox" id="findReplacementCheck" style="width:15px;height:15px;">
+          Шукати заміну за назвою без фасовки (коли постачальник змінює коди). Потрібна колонка «Наявність за кольором»
+        </label>
       </div>
 
       <div class="src-toggle">
@@ -957,7 +961,7 @@ async function deleteSupplierProfile(name){
 }
 function emptySupplierProfile(name){
   return { name, mapping:{code:-1,name:-1,name2:-1,price:-1,avail:-1}, headerLabels:{}, hasHeader:null,
-    discountPct:0, surchargePct:0, markupOptPct:null, markupRetailPct:null, manualMatches:{}, ignoredNames:{}, updatedAt:null };
+    discountPct:0, surchargePct:0, markupOptPct:null, markupRetailPct:null, manualMatches:{}, ignoredNames:{}, findReplacement:false, noReplace:{}, updatedAt:null };
 }
 async function restoreLastBase(){
   const data = await loadBaseFromDB();
@@ -1800,22 +1804,33 @@ document.getElementById('compareBtn').addEventListener('click', ()=>{
     if(!base){
       const row = buildResultRow(pr.code, pr.name, pr.price, null, !pr.code, pr.listPrice, pr.discountPct, pr.surchargePct, pr.name);
       row.avail = pr.avail || '';
+      row.supplierCode = pr.code;
       results.push(row);
     }else{
       const row = buildResultRow(matchedCode, base.name || pr.name, pr.price, base, false, pr.listPrice, pr.discountPct, pr.surchargePct, pr.name);
       if(matchSource==='codeInName') row.matchedByCodeInName = true;
       if(matchSource==='supplier') row.matchedBySupplierMemory = true;
       row.avail = pr.avail || '';
+      row.supplierCode = pr.code;
       results.push(row);
     }
   }
   state.results = results;
+  let replInfo = '';
+  if(state.currentSupplierProfile && state.currentSupplierProfile.findReplacement){
+    if(results.some(r=>r.avail==='+' || r.avail==='-')){
+      const s = applyReplacements();
+      replInfo = ` · замін: ${s.auto}` + (s.ask ? `, потребують вибору: ${s.ask}` : '');
+    }else{
+      replInfo = ' · заміни не шукалися: не вказано колонку «Наявність за кольором»';
+    }
+  }
   state.resultSearchQuery = '';
   const rsi = document.getElementById('resultSearchInput');
   if(rsi){ rsi.value=''; document.getElementById('resultSearchClear').style.display='none'; }
   renderResults();
   goToTab('result');
-  toast(`Порівняно ${results.length} товарів`);
+  toast(`Порівняно ${state.results.length} товарів${replInfo}`);
 });
 
 const DEFAULT_OPT_MARKUP = 1.2;    // +20% опт за замовчуванням
@@ -1864,9 +1879,140 @@ function buildResultRowCore(code, name, newPrice, base, noCode, listPrice, disco
 }
 
 
+/* ============================================================
+   ЗАМІНА КОДУ: та сама назва, інша фасовка в дужках у кінці
+   ============================================================ */
+function splitPack(name){
+  // відрізає фасовку в кінці назви: "(10)", "(10 шт)", "(уп. 50)", "(10/100)", можна з ", шт" після дужок
+  const s = String(name||'').trim();
+  const m = s.match(/^(.*?)\s*\(([^()]*)\)(\s*,?\s*(?:шт|уп|м)\.?)?$/i);
+  if(m){
+    const inner = m[2].trim();
+    const rest = inner.toLowerCase().replace(/(штук|шт|упаковка|упак|уп|пак|ящик|ящ|кор|в|по|м)(?![a-zа-яіїєґ])\.?/g,'');
+    const isFraction = /^[1357]\s*\/\s*[248]$/.test(inner); // (1/2), (3/4) — це діаметр, а не фасовка
+    if(/\d/.test(inner) && /^[\d\s\/.,xх×*]*$/.test(rest) && !isFraction){
+      return { key: normalize(m[1] + (m[3]||'')), pack: inner };
+    }
+  }
+  return { key: normalize(s), pack: '' };
+}
+function replKey(newName, code){ return normalize(newName)+'|'+code; }
+
+function findReplacementPairs(){
+  const rows = state.results;
+  const profile = state.currentSupplierProfile || {};
+  const noReplace = profile.noReplace || {};
+  const ignored = profile.ignoredNames || {};
+  const byCode = new Map(); // наш код -> рядки прайсу, що вже зіставлені з ним
+  rows.forEach(r=>{
+    if(r.status!=='ok') return;
+    if(!byCode.has(r.code)) byCode.set(r.code, []);
+    byCode.get(r.code).push(r);
+  });
+  // «старі» позиції: є в базі, але в прайсі або червоні, або відсутні зовсім
+  const oldByKey = new Map();
+  const addOld = (name, code, oldRow)=>{
+    const s = splitPack(name);
+    if(!s.key) return;
+    if(!oldByKey.has(s.key)) oldByKey.set(s.key, new Map());
+    const m = oldByKey.get(s.key);
+    if(!m.has(code) || (oldRow && !m.get(code).oldRow)) m.set(code, {code, oldRow, pack:s.pack});
+  };
+  state.baseList.forEach(item=>{
+    const matched = byCode.get(item.code);
+    if(!matched){ addOld(item.name, item.code, null); return; }
+    if(matched.some(r=>r.avail!=='-')) return; // наш товар є в наявності під своїм кодом — заміна не потрібна
+    addOld(item.name, item.code, matched[0]);
+    addOld(matched[0].origName, item.code, matched[0]);
+  });
+  const pairs = [];
+  rows.forEach(r=>{
+    if(r.status==='ok' || r.avail!=='+') return;
+    if(ignored[normalize(r.origName)]) return;
+    const s = splitPack(r.origName);
+    const m = oldByKey.get(s.key);
+    if(!m) return;
+    m.forEach(o=>{
+      if(noReplace[replKey(r.origName, o.code)]) return;
+      pairs.push({code:o.code, oldRow:o.oldRow, oldPack:o.pack, newRow:r, newPack:s.pack});
+    });
+  });
+  return pairs;
+}
+
+function mergeReplacement(pair){
+  const item = state.baseMap.get(pair.code);
+  const {oldRow, newRow} = pair;
+  if(!item || !state.results.includes(newRow)) return false;
+  const row = buildResultRow(item.code, item.name, newRow.newPrice, item, false, newRow.listPrice, newRow.discountPct, newRow.surchargePct, newRow.origName);
+  row.avail = newRow.avail;
+  row.supplierCode = newRow.supplierCode;
+  row.repl = { oldRow, newRow, oldPack:pair.oldPack, newPack:pair.newPack };
+  const hasOld = oldRow && state.results.includes(oldRow);
+  state.results[state.results.indexOf(hasOld ? oldRow : newRow)] = row;
+  if(hasOld) state.results.splice(state.results.indexOf(newRow), 1);
+  return true;
+}
+
+function applyReplacements(){
+  let auto = 0;
+  // 1) раніше підтверджена заміна: новий рядок уже зіставлений з пам'яті, старий червоний — зливаємо в один
+  state.results.filter(r=>r.status==='ok' && r.matchedBySupplierMemory && r.avail==='+').forEach(newRow=>{
+    const oldRow = state.results.find(r=>r!==newRow && r.status==='ok' && r.code===newRow.code && r.avail==='-');
+    if(!oldRow) return;
+    if(mergeReplacement({code:newRow.code, oldRow, newRow, oldPack:splitPack(oldRow.origName).pack, newPack:splitPack(newRow.origName).pack})) auto++;
+  });
+  // 2) автоматично — лише коли старий рядок червоний і варіант рівно один з обох боків
+  const pairs = findReplacementPairs();
+  pairs.forEach(p=>{
+    if(!p.oldRow) return;
+    if(pairs.filter(x=>x.code===p.code).length!==1) return;
+    if(pairs.filter(x=>x.newRow===p.newRow).length!==1) return;
+    if(mergeReplacement(p)) auto++;
+  });
+  // 3) решту пропонуємо на вибір
+  const rest = findReplacementPairs();
+  rest.forEach(p=>{ (p.newRow.replOptions = p.newRow.replOptions || []).push(p); });
+  return { auto, ask: new Set(rest.map(p=>p.newRow)).size };
+}
+
+function acceptReplacement(idx, code){
+  const newRow = state.results[idx];
+  const pair = newRow && (newRow.replOptions||[]).find(p=>p.code===code);
+  if(!pair) return;
+  pair.oldRow = state.results.find(r=>r.status==='ok' && r.code===code && r.avail==='-') || null;
+  if(!mergeReplacement(pair)) return;
+  // цей наш код зайнято — прибираємо його з пропозицій в інших рядках
+  state.results.forEach(r=>{ if(r.replOptions) r.replOptions = r.replOptions.filter(p=>p.code!==code); });
+  rememberSupplierMatch(newRow.origName, code);
+  renderResults();
+  toast('Заміну застосовано: '+code);
+}
+
+function cancelReplacement(idx){
+  const r = state.results[idx];
+  if(!r || !r.repl) return;
+  const {oldRow, newRow} = r.repl;
+  forgetSupplierMatch(newRow.origName);
+  const p = state.currentSupplierProfile;
+  if(p){
+    p.noReplace = p.noReplace || {};
+    p.noReplace[replKey(newRow.origName, r.code)] = true;
+    saveSupplierProfile(p);
+  }
+  // якщо новий рядок був зіставлений з пам'яті — повертаємо його як «не знайдено»
+  const restored = newRow.status==='ok'
+    ? Object.assign(buildResultRow(newRow.supplierCode, newRow.origName, newRow.newPrice, null, !newRow.supplierCode, newRow.listPrice, newRow.discountPct, newRow.surchargePct, newRow.origName), {avail:newRow.avail, supplierCode:newRow.supplierCode})
+    : newRow;
+  delete restored.replOptions;
+  state.results.splice(idx, 1, ...(oldRow ? [oldRow, restored] : [restored]));
+  renderResults();
+  toast('Заміну скасовано — ця пара більше не підставлятиметься');
+}
+
 function matchesResultSearch(r, terms){
   if(terms.length===0) return true;
-  const hay = (String(r.code||'')+' '+String(r.name||'')+' '+String(r.origName||'')).toLowerCase();
+  const hay = (String(r.code||'')+' '+String(r.name||'')+' '+String(r.origName||'')+' '+String(r.supplierCode||'')).toLowerCase();
   return terms.every(t=>hay.includes(t));
 }
 function renderResults(){
@@ -1965,6 +2111,19 @@ function renderResults(){
       }
     }
 
+    if(r.repl){
+      const packs = (r.repl.oldPack||r.repl.newPack) ? `<br>фасовка: ${escapeHtml(r.repl.oldPack||'—')} → ${escapeHtml(r.repl.newPack||'—')}` : '';
+      const priceWarn = (r.pct!==null && Math.abs(r.pct)>30) ? '<br><span style="color:var(--danger);">⚠ перевірте ціну (за шт. чи за упак.)</span>' : '';
+      statusHtml = `<span class="status-chip ai">⇄ заміна</span><div class="cand" style="margin-top:3px;">новий код: <b>${escapeHtml(r.supplierCode||'без коду')}</b>${packs}${priceWarn}</div>`;
+      actionHtml = `<div class="ai-actions"><button class="btn small ghost" data-act="cancel-repl" data-idx="${idx}">↩ Скасувати заміну</button></div>`;
+    }else if(r.status!=='ok' && r.status!=='suggest' && r.replOptions && r.replOptions.length){
+      statusHtml = '<span class="status-chip ai">⇄ можлива заміна</span>';
+      actionHtml = r.replOptions.map(p=>{
+        const item = state.baseMap.get(p.code);
+        return `<div class="cand" style="margin-bottom:5px;white-space:normal;overflow-wrap:anywhere;">замість <b>${escapeHtml(p.code)}</b> — ${escapeHtml(item?item.name:'')}${p.oldRow?'':' (старого коду в прайсі немає)'}<br><button class="btn small primary" data-act="accept-repl" data-idx="${idx}" data-code="${escapeHtml(p.code)}">Замінити</button></div>`;
+      }).join('') + actionHtml;
+    }
+
     if(r.status==='suggest'){
       // для рядків із кандидатами відводимо всю ширину рядка під список — вужня остання
       // колонка робила назви товарів нечитабельними, а колонка "Назва" простоювала пустою
@@ -2022,6 +2181,8 @@ document.getElementById('resultTableBody').addEventListener('click', (e)=>{
   if(act==='manual-search') openManualSearch(idx);
   if(act==='reopen-match') reopenMatchForRow(idx);
   if(act==='forget-match') forgetMatchForRow(idx);
+  if(act==='accept-repl') acceptReplacement(idx, btn.dataset.code);
+  if(act==='cancel-repl') cancelReplacement(idx);
 });
 
 /* ============================================================
@@ -2218,9 +2379,10 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
       'Валюта': r.currency||'',
       '% зміни': r.pct!==null? Math.round(r.pct*100)/100 : '',
       'Статус': 'Знайдено',
+      'Код постачальника (заміна)': r.repl ? (r.supplierCode||'') : '',
     };});
     const ws = XLSX.utils.json_to_sheet(rows);
-    ws['!cols'] = [{wch:16},{wch:50},{wch:12},{wch:10},{wch:16},{wch:14},{wch:12},{wch:12},{wch:14},{wch:16},{wch:11},{wch:9},{wch:10},{wch:22}];
+    ws['!cols'] = [{wch:16},{wch:50},{wch:12},{wch:10},{wch:16},{wch:14},{wch:12},{wch:12},{wch:14},{wch:16},{wch:11},{wch:9},{wch:10},{wch:22},{wch:26}];
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Переоцінка');
     const fname = `Переоцінка_${supplierPart}${dateStr}.xlsx`;
@@ -2549,7 +2711,7 @@ document.addEventListener('keydown', e=>{
 document.getElementById('aiAllBtn').addEventListener('click', async ()=>{
   const targets = state.results
     .map((r,i)=>({r,i}))
-    .filter(x=>x.r.status==='notfound');
+    .filter(x=>x.r.status==='notfound' && !(x.r.replOptions && x.r.replOptions.length));
   if(targets.length===0){ toast('Немає товарів, що потребують підбору', true); return; }
 
   const progWrap = document.getElementById('resultProgress');
@@ -2616,7 +2778,16 @@ function forgetSupplierMatch(name, opts){
   saveSupplierProfile(profile);
   updateSupplierHint();
 }
+document.getElementById('findReplacementCheck').addEventListener('change', e=>{
+  const p = state.currentSupplierProfile;
+  if(!p) return;
+  p.findReplacement = e.target.checked;
+  saveSupplierProfile(p);
+  if(state.results.length>0) toast('Щоб застосувати, натисніть «Порівняти ціни» ще раз');
+});
 function updateSupplierHint(){
+  document.getElementById('replaceWrap').style.display = state.currentSupplier ? 'flex' : 'none';
+  document.getElementById('findReplacementCheck').checked = !!(state.currentSupplierProfile && state.currentSupplierProfile.findReplacement);
   const hint = document.getElementById('supplierHint');
   const delBtn = document.getElementById('deleteSupplierBtn');
   if(!state.currentSupplier){
@@ -2743,7 +2914,7 @@ function rowsToSheet(headers, rows){
   return XLSX.utils.aoa_to_sheet(aoa);
 }
 function exportSuppliersXlsx(profiles, dateStr){
-  const mainHeaders = ['Постачальник','Знижка, %','Накидка, %','Націнка опт, %','Націнка розн., %','Колонка: Код','Колонка: Назва','Колонка: Назва2','Колонка: Ціна','Колонка: Наличие','Є шапка','Підписи шапки (JSON)','Оновлено'];
+  const mainHeaders = ['Постачальник','Знижка, %','Накидка, %','Націнка опт, %','Націнка розн., %','Колонка: Код','Колонка: Назва','Колонка: Назва2','Колонка: Ціна','Колонка: Наличие','Є шапка','Підписи шапки (JSON)','Оновлено','Пошук заміни','Скасовані заміни (JSON)'];
   const mainRows = profiles.map(p=>({
     'Постачальник': p.name,
     'Знижка, %': p.discountPct||0,
@@ -2758,6 +2929,8 @@ function exportSuppliersXlsx(profiles, dateStr){
     'Є шапка': p.hasHeader===true ? 'так' : (p.hasHeader===false ? 'ні' : ''),
     'Підписи шапки (JSON)': JSON.stringify(p.headerLabels||{}),
     'Оновлено': p.updatedAt || '',
+    'Пошук заміни': p.findReplacement ? 'так' : 'ні',
+    'Скасовані заміни (JSON)': JSON.stringify(p.noReplace||{}),
   }));
   const matchHeaders = ['Постачальник','Назва в прайсі','Код у базі'];
   const matchRows = [];
@@ -2800,6 +2973,8 @@ async function parseSuppliersXlsx(file){
       },
       hasHeader: r['Є шапка']==='так' ? true : (r['Є шапка']==='ні' ? false : null),
       headerLabels, manualMatches:{}, ignoredNames:{}, updatedAt: r['Оновлено']||null,
+      findReplacement: r['Пошук заміни']==='так',
+      noReplace: (()=>{ try{ return JSON.parse(r['Скасовані заміни (JSON)']||'{}'); }catch(e){ return {}; } })(),
     };
   });
   const byName = new Map(profiles.map(p=>[p.name,p]));
@@ -2906,6 +3081,8 @@ async function importSuppliersFlow(profiles){
       mergedProfile.markupRetailPct = (incoming.markupRetailPct!=null) ? incoming.markupRetailPct : existing.markupRetailPct;
       mergedProfile.manualMatches = Object.assign({}, existing.manualMatches||{}, incoming.manualMatches||{});
       mergedProfile.ignoredNames = Object.assign({}, existing.ignoredNames||{}, incoming.ignoredNames||{});
+      mergedProfile.findReplacement = incoming.findReplacement || existing.findReplacement;
+      mergedProfile.noReplace = Object.assign({}, existing.noReplace||{}, incoming.noReplace||{});
       mergedProfile.name = name;
       await saveSupplierProfile(mergedProfile);
       merged++;
