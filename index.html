@@ -411,7 +411,7 @@ body.locked .app{display:none;}
       <div class="brand-mark">П</div>
       <div class="brand-text">
         <h1>Переоцінка</h1>
-        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.7.1 · 14.12.2026 · пробна</p>
+        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.7 · 14.12.2026 · пробна</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -2459,9 +2459,6 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
   const dups = duplicatePlus();
   if(dups.size && !confirm(`Увага: є коди з двома «+» (${dups.size}): ${Array.from(dups.keys()).slice(0,10).join(', ')}${dups.size>10?'…':''}.\nВсе одно вивантажити?`)) return;
   const found = state.results.filter(r=>r.status==='ok');
-  // спірні позиції (2 «+» на один код) — на самому верху файлу, поруч одна з одною
-  const dupTop = Array.from(dups.values()).flat();
-  found.splice(0, found.length, ...dupTop, ...found.filter(r=>!dupTop.includes(r)));
   const notFound = state.results.filter(r=>r.status!=='ok');
 
   if(found.length===0 && notFound.length===0){ toast('Немає даних для експорту', true); return; }
