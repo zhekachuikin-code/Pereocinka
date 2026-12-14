@@ -1890,7 +1890,8 @@ function splitPack(name){
     const inner = m[2].trim();
     const rest = inner.toLowerCase().replace(/(штук|шт|упаковка|упак|уп|пак|ящик|ящ|кор|в|по|м)(?![a-zа-яіїєґ])\.?/g,'');
     const isFraction = /^[1357]\s*\/\s*[248]$/.test(inner); // (1/2), (3/4) — це діаметр, а не фасовка
-    if(/\d/.test(inner) && /^[\d\s\/.,xх×*]*$/.test(rest) && !isFraction){
+    const packWords = /\d\s*шт|шт\s*[\/.]|ящ|пак|уп|кор|меш|міш|бухт|рул/i.test(inner); // «1000 шт/ящ, 100 шт/пакет»
+    if(/\d/.test(inner) && (packWords || /^[\d\s\/.,xх×*]*$/.test(rest)) && !isFraction){
       return { key: normalize(m[1] + (m[3]||'')), pack: inner };
     }
   }
@@ -1953,10 +1954,15 @@ function mergeReplacement(pair){
 function applyReplacements(){
   let auto = 0;
   // 1) раніше підтверджена заміна: новий рядок уже зіставлений з пам'яті, старий червоний — зливаємо в один
-  state.results.filter(r=>r.status==='ok' && r.matchedBySupplierMemory && r.avail==='+').forEach(newRow=>{
-    const oldRow = state.results.find(r=>r!==newRow && r.status==='ok' && r.code===newRow.code && r.avail==='-');
-    if(!oldRow) return;
-    if(mergeReplacement({code:newRow.code, oldRow, newRow, oldPack:splitPack(oldRow.origName).pack, newPack:splitPack(newRow.origName).pack})) auto++;
+  state.results.filter(r=>r.status==='ok' && r.avail==='+' && (r.matchedBySupplierMemory || r.matchedByCodeInName)).forEach(newRow=>{
+    const s = splitPack(newRow.origName);
+    const reds = state.results.filter(r=>r!==newRow && r.status==='ok' && r.code===newRow.code && r.avail==='-');
+    if(reds.length!==1) return;
+    const oldRow = reds[0], o = splitPack(oldRow.origName);
+    if(!newRow.matchedBySupplierMemory && o.key!==s.key) return;
+    const noReplace = (state.currentSupplierProfile && state.currentSupplierProfile.noReplace) || {};
+    if(noReplace[replKey(newRow.origName, newRow.code)]) return;
+    if(mergeReplacement({code:newRow.code, oldRow, newRow, oldPack:o.pack, newPack:s.pack})) auto++;
   });
   // 2) автоматично — лише коли старий рядок червоний і варіант рівно один з обох боків
   const pairs = findReplacementPairs();
