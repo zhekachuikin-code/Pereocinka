@@ -411,7 +411,7 @@ body.locked .app{display:none;}
       <div class="brand-mark">П</div>
       <div class="brand-text">
         <h1>Переоцінка</h1>
-        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.7 · 14.12.2026 · пробна</p>
+        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.7.2 · 14.12.2026 · пробна</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -1905,15 +1905,27 @@ function splitPack(name){
 // ключ порівняння: без пробілів і без різниці між однаковими на вигляд латинськими та кириличними літерами
 const LOOKALIKE = {'а':'a','в':'b','е':'e','і':'i','к':'k','м':'m','н':'h','о':'o','р':'p','с':'c','т':'t','у':'y','х':'x'};
 function nameKey(s){ return normalize(s).replace(/[авеікмнорстух]/g, c=>LOOKALIKE[c]).replace(/[\s\u200B-\u200D\uFEFF]/g,''); }
-function explainNoReplacement(r){
+function buildExplainIndex(){
+  const red = new Map(), plusCodes = new Set();
+  state.results.forEach(x=>{
+    if(x.avail==='-'){
+      const k = splitPack(x.origName).key;
+      if(!red.has(k)) red.set(k, []);
+      red.get(k).push(x);
+    }else if(x.status==='ok') plusCodes.add(x.code);
+  });
+  return { red, plusCodes };
+}
+function explainNoReplacement(r, index){
+  const idx = index || buildExplainIndex();
   const s = splitPack(r.origName), p = state.currentSupplierProfile || {};
   if((p.ignoredNames||{})[normalize(r.origName)]) return 'для цієї назви раніше натиснуто «Забути»';
-  const same = state.results.filter(x=>x!==r && x.avail==='-' && splitPack(x.origName).key===s.key);
+  const same = idx.red.get(s.key) || [];
   if(!same.length) return 'у прайсі немає червоного рядка з такою самою назвою (без фасовки)';
   const linked = same.filter(x=>x.status==='ok');
   if(!linked.length) return 'червоний рядок з такою назвою є, але він не прив\'язаний до нашого товару';
   const code = linked[0].code;
-  if(state.results.some(x=>x.status==='ok' && x.code===code && x.avail!=='-')) return 'наш товар '+code+' вже є в наявності в іншому рядку';
+  if(idx.plusCodes.has(code)) return 'наш товар '+code+' вже є в наявності в іншому рядку';
   if((p.noReplace||{})[replKey(r.origName, code)]) return 'заміну на '+code+' раніше скасовано';
   return '';
 }
@@ -1986,9 +1998,10 @@ function applyReplacements(){
   });
   // 2) автоматично — лише коли старий рядок червоний і варіант рівно один з обох боків
   const pairs = findReplacementPairs();
+  const perCode = new Map(), perRow = new Map();
+  pairs.forEach(p=>{ perCode.set(p.code, (perCode.get(p.code)||0)+1); perRow.set(p.newRow, (perRow.get(p.newRow)||0)+1); });
   pairs.forEach(p=>{
-    if(pairs.filter(x=>x.code===p.code).length!==1) return;
-    if(pairs.filter(x=>x.newRow===p.newRow).length!==1) return;
+    if(perCode.get(p.code)!==1 || perRow.get(p.newRow)!==1) return;
     if(mergeReplacement(p)) auto++;
   });
   // 3) решту пропонуємо на вибір
@@ -2065,6 +2078,7 @@ function duplicatePlus(){
   return out;
 }
 function applyCodeRules(){
+  const gone = new Set();
   rowsByCode().forEach(rows=>{
     if(rows.length<2) return;
     let drop;
@@ -2073,11 +2087,9 @@ function applyCodeRules(){
       const keep = rows.reduce((a,b)=>b.listPrice>a.listPrice ? b : a);
       drop = rows.filter(r=>r!==keep);
     }
-    drop.forEach(r=>{
-      state.results.splice(state.results.indexOf(r), 1);
-      state.dropped.push(r);
-    });
+    drop.forEach(r=>{ gone.add(r); state.dropped.push(r); });
   });
+  if(gone.size) state.results = state.results.filter(r=>!gone.has(r));
 }
 function restoreDropped(){
   // перед будь-яким перерахунком повертаємо прибрані рядки, щоб після зміни коду нічого не загубилось
@@ -2087,10 +2099,10 @@ function restoreDropped(){
   });
   state.dropped = [];
 }
-function droppedNote(r){
+function droppedNote(r, byCode){
   if(r.status!=='ok') return '';
-  const list = (state.dropped||[]).filter(x=>x.code===r.code);
-  if(!list.length) return '';
+  const list = byCode.get(r.code);
+  if(!list) return '';
   return 'прибрано «−»: ' + list.map(x=>(x.supplierCode||'без коду')+' ('+fmtPrice(x.listPrice)+')').join(', ');
 }
 function renderDupWarning(dups){
@@ -2112,6 +2124,9 @@ function renderResults(){
   tbody.innerHTML = '';
   const dups = duplicatePlus();
   renderDupWarning(dups);
+  let explainIndex = null;
+  const droppedByCode = new Map();
+  (state.dropped||[]).forEach(x=>{ if(!droppedByCode.has(x.code)) droppedByCode.set(x.code, []); droppedByCode.get(x.code).push(x); });
   const n = state.results.length;
   document.getElementById('resultCountPill').textContent = n;
   const missing = state.results.filter(r=>r.status!=='ok').length;
@@ -2205,7 +2220,7 @@ function renderResults(){
 
     const replOn = !!(state.currentSupplierProfile && state.currentSupplierProfile.findReplacement);
     if(replOn && r.status==='notfound' && r.avail==='+' && !(r.replOptions && r.replOptions.length)){
-      const why = explainNoReplacement(r);
+      const why = explainNoReplacement(r, explainIndex || (explainIndex = buildExplainIndex()));
       if(why) statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;">без заміни: '+escapeHtml(why)+'</div>';
     }
 
@@ -2225,7 +2240,7 @@ function renderResults(){
       tr.className = 'row-danger';
       statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;color:var(--danger);font-weight:600;">⚠ 2 плюси на один код</div>';
     }
-    const note = droppedNote(r);
+    const note = droppedNote(r, droppedByCode);
     if(note) statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;">'+escapeHtml(note)+'</div>';
 
     if(r.status==='suggest'){
@@ -2459,6 +2474,9 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
   const dups = duplicatePlus();
   if(dups.size && !confirm(`Увага: є коди з двома «+» (${dups.size}): ${Array.from(dups.keys()).slice(0,10).join(', ')}${dups.size>10?'…':''}.\nВсе одно вивантажити?`)) return;
   const found = state.results.filter(r=>r.status==='ok');
+  // спірні позиції (2 «+» на один код) — на самому верху файлу, поруч одна з одною
+  const dupTop = Array.from(dups.values()).flat();
+  found.splice(0, found.length, ...dupTop, ...found.filter(r=>!dupTop.includes(r)));
   const notFound = state.results.filter(r=>r.status!=='ok');
 
   if(found.length===0 && notFound.length===0){ toast('Немає даних для експорту', true); return; }
