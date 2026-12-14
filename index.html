@@ -1909,21 +1909,17 @@ function findReplacementPairs(){
     if(!byCode.has(r.code)) byCode.set(r.code, []);
     byCode.get(r.code).push(r);
   });
-  // «старі» позиції: є в базі, але в прайсі або червоні, або відсутні зовсім
+  // «старі» позиції — червоні рядки прайсу, що відповідають нашим товарам.
+  // Назви порівнюються ЛИШЕ між рядками прайсу постачальника, назви з нашої бази не використовуються.
   const oldByKey = new Map();
-  const addOld = (name, code, oldRow)=>{
-    const s = splitPack(name);
-    if(!s.key) return;
-    if(!oldByKey.has(s.key)) oldByKey.set(s.key, new Map());
-    const m = oldByKey.get(s.key);
-    if(!m.has(code) || (oldRow && !m.get(code).oldRow)) m.set(code, {code, oldRow, pack:s.pack});
-  };
-  state.baseList.forEach(item=>{
-    const matched = byCode.get(item.code);
-    if(!matched){ addOld(item.name, item.code, null); return; }
-    if(matched.some(r=>r.avail!=='-')) return; // наш товар є в наявності під своїм кодом — заміна не потрібна
-    addOld(item.name, item.code, matched[0]);
-    addOld(matched[0].origName, item.code, matched[0]);
+  byCode.forEach((matched, code)=>{
+    if(matched.some(r=>r.avail!=='-')) return; // наш товар уже є в наявності — заміна не потрібна
+    matched.forEach(oldRow=>{
+      const s = splitPack(oldRow.origName);
+      if(!s.key) return;
+      if(!oldByKey.has(s.key)) oldByKey.set(s.key, new Map());
+      oldByKey.get(s.key).set(code, {code, oldRow, pack:s.pack});
+    });
   });
   const pairs = [];
   rows.forEach(r=>{
@@ -1965,7 +1961,6 @@ function applyReplacements(){
   // 2) автоматично — лише коли старий рядок червоний і варіант рівно один з обох боків
   const pairs = findReplacementPairs();
   pairs.forEach(p=>{
-    if(!p.oldRow) return;
     if(pairs.filter(x=>x.code===p.code).length!==1) return;
     if(pairs.filter(x=>x.newRow===p.newRow).length!==1) return;
     if(mergeReplacement(p)) auto++;
@@ -1974,6 +1969,12 @@ function applyReplacements(){
   const rest = findReplacementPairs();
   rest.forEach(p=>{ (p.newRow.replOptions = p.newRow.replOptions || []).push(p); });
   return { auto, ask: new Set(rest.map(p=>p.newRow)).size };
+}
+
+function refreshReplacements(){
+  if(!(state.currentSupplierProfile && state.currentSupplierProfile.findReplacement)) return;
+  state.results.forEach(r=>{ delete r.replOptions; });
+  applyReplacements();
 }
 
 function acceptReplacement(idx, code){
@@ -2119,8 +2120,7 @@ function renderResults(){
     }else if(r.status!=='ok' && r.status!=='suggest' && r.replOptions && r.replOptions.length){
       statusHtml = '<span class="status-chip ai">⇄ можлива заміна</span>';
       actionHtml = r.replOptions.map(p=>{
-        const item = state.baseMap.get(p.code);
-        return `<div class="cand" style="margin-bottom:5px;white-space:normal;overflow-wrap:anywhere;">замість <b>${escapeHtml(p.code)}</b> — ${escapeHtml(item?item.name:'')}${p.oldRow?'':' (старого коду в прайсі немає)'}<br><button class="btn small primary" data-act="accept-repl" data-idx="${idx}" data-code="${escapeHtml(p.code)}">Замінити</button></div>`;
+        return `<div class="cand" style="margin-bottom:5px;white-space:normal;overflow-wrap:anywhere;">замість <b>${escapeHtml(p.code)}</b> — ${escapeHtml(p.oldRow.origName)}<br><button class="btn small primary" data-act="accept-repl" data-idx="${idx}" data-code="${escapeHtml(p.code)}">Замінити</button></div>`;
       }).join('') + actionHtml;
     }
 
@@ -2600,6 +2600,7 @@ function acceptCandidate(idx, code){
   rebuilt.avail = r.avail || '';
   state.results[idx] = rebuilt;
   rememberSupplierMatch(origName, cand.item.code);
+  refreshReplacements();
   renderResults();
   toast('Код застосовано: '+cand.item.code);
 }
@@ -2693,6 +2694,7 @@ function selectManualItem(code){
   state.results[idx] = rebuilt;
   rememberSupplierMatch(origName, item.code);
   closeManualSearch();
+  refreshReplacements();
   renderResults();
   toast('Код застосовано вручну: '+item.code);
 }
@@ -2734,6 +2736,7 @@ document.getElementById('aiAllBtn').addEventListener('click', async ()=>{
   }
   progWrap.style.display='none';
   document.getElementById('aiAllBtn').disabled = false;
+  refreshReplacements();
   renderResults();
   toast(`Оброблено ${done}: автоматично зіставлено ${auto}, схожих варіантів ${suggest}`);
 });
