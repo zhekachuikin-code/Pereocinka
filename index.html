@@ -411,7 +411,7 @@ body.locked .app{display:none;}
       <div class="brand-mark">П</div>
       <div class="brand-text">
         <h1>Переоцінка</h1>
-        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.8 · 15.12.2026 · пробна</p>
+        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.8.1 · 15.12.2026 · пробна</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -1223,7 +1223,7 @@ function handleBaseFile(file){
       let iOpt    = findHeaderIndex(header, ['опт']);
       let iRetail = findHeaderIndex(header, ['розн','роздр']);
       let iCur    = findHeaderIndex(header, ['валют']);
-      const iQty  = findHeaderIndex(header, ['кільк','колич','залиш','остат','qty']);
+      const iQty  = findHeaderIndex(header, ['кільк','колич','залиш','остат','qty','кво','ксть']);
       const usedFallback = (iCode<0||iName<0||iPrice<0||iOpt<0||iRetail<0);
       if(usedFallback){ iCode=0; iName=1; iPrice=2; iOpt=3; iRetail=4; iCur = iCur>=0?iCur:-1; }
 
