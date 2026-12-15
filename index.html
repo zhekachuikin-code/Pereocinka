@@ -411,7 +411,7 @@ body.locked .app{display:none;}
       <div class="brand-mark">П</div>
       <div class="brand-text">
         <h1>Переоцінка</h1>
-        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.7.2 · 14.12.2026 · пробна</p>
+        <p>ІНСТРУМЕНТ ЗІСТАВЛЕННЯ ЦІН · v1.8 · 15.12.2026 · пробна</p>
       </div>
     </div>
     <div class="topbar-right">
@@ -1223,6 +1223,7 @@ function handleBaseFile(file){
       let iOpt    = findHeaderIndex(header, ['опт']);
       let iRetail = findHeaderIndex(header, ['розн','роздр']);
       let iCur    = findHeaderIndex(header, ['валют']);
+      const iQty  = findHeaderIndex(header, ['кільк','колич','залиш','остат','qty']);
       const usedFallback = (iCode<0||iName<0||iPrice<0||iOpt<0||iRetail<0);
       if(usedFallback){ iCode=0; iName=1; iPrice=2; iOpt=3; iRetail=4; iCur = iCur>=0?iCur:-1; }
 
@@ -1241,6 +1242,7 @@ function handleBaseFile(file){
         const optMarkup = (price>0 && !isNaN(opt)) ? opt/price : NaN;
         const retailMarkup = (price>0 && !isNaN(retail)) ? retail/price : NaN;
         const item = {code,name,price:isNaN(price)?0:price,opt:isNaN(opt)?0:opt,retail:isNaN(retail)?0:retail,optMarkup,retailMarkup,currency};
+        if(iQty>=0){ const q = parseNum(row[iQty]); item.qty = isNaN(q) ? 0 : q; }
         list.push(item);
         map.set(code, item);
       }
@@ -1253,6 +1255,8 @@ function handleBaseFile(file){
       state.baseLoadedAt = new Date();
       refreshBaseUI();
       logTo('baseLog', `Готово. Завантажено ${list.length.toLocaleString('uk-UA')} товарів з листа «${sheetName}».`, 'ok');
+      if(iQty>=0) logTo('baseLog', `Кількість береться з колонки «${header[iQty]}».`, 'ok');
+      else logTo('baseLog', 'Колонку кількості не знайдено (шукав «кільк», «залиш», «остат»): правило «є на складі = +» не працюватиме.', 'err');
       if(usedFallback) logTo('baseLog', 'Заголовки колонок не розпізнано напряму — використано позиційну відповідність (A–E).');
       toast(`База оновлена: ${list.length.toLocaleString('uk-UA')} товарів`);
       saveBaseToDB(list, file.name, state.baseLoadedAt);
@@ -1808,12 +1812,16 @@ document.getElementById('compareBtn').addEventListener('click', ()=>{
       row.supplierCode = pr.code;
       results.push(row);
     }else{
-      const row = buildResultRow(matchedCode, base.name || pr.name, pr.price, base, false, pr.listPrice, pr.discountPct, pr.surchargePct, pr.name);
-      if(matchSource==='codeInName') row.matchedByCodeInName = true;
-      if(matchSource==='supplier') row.matchedBySupplierMemory = true;
-      row.avail = pr.avail || '';
-      row.supplierCode = pr.code;
-      results.push(row);
+      const dupItems = baseDupMap().get(matchedCode);
+      for(const it of (dupItems || [base])){
+        const row = buildResultRow(matchedCode, it.name || pr.name, pr.price, it, false, pr.listPrice, pr.discountPct, pr.surchargePct, pr.name);
+        if(matchSource==='codeInName') row.matchedByCodeInName = true;
+        if(matchSource==='supplier') row.matchedBySupplierMemory = true;
+        if(dupItems) row.baseDup = true;
+        row.avail = pr.avail || '';
+        row.supplierCode = pr.code;
+        results.push(row);
+      }
     }
   }
   state.results = results;
@@ -1828,6 +1836,11 @@ document.getElementById('compareBtn').addEventListener('click', ()=>{
     }
   }
   applyCodeRules();
+  const stockN = applyStock();
+  if(stockN) replInfo += ` · «+» за нашим залишком: ${stockN}`;
+  if(!baseHasQty()) replInfo += ' · у базі немає кількості — перезавантажте базу';
+  const baseDupN = new Set(state.results.filter(r=>r.baseDup).map(r=>r.code)).size;
+  if(baseDupN) replInfo += ` · ⚠ кодів двічі в базі: ${baseDupN}`;
   const dupCount = duplicatePlus().size;
   if(dupCount) replInfo += ` · ⚠ кодів з двома «+»: ${dupCount}`;
   state.resultSearchQuery = '';
@@ -1835,7 +1848,7 @@ document.getElementById('compareBtn').addEventListener('click', ()=>{
   if(rsi){ rsi.value=''; document.getElementById('resultSearchClear').style.display='none'; }
   renderResults();
   goToTab('result');
-  toast(`Порівняно ${state.results.length} товарів${replInfo}`, dupCount>0);
+  toast(`Порівняно ${state.results.length} товарів${replInfo}`, dupCount>0 || baseDupN>0);
 });
 
 const DEFAULT_OPT_MARKUP = 1.2;    // +20% опт за замовчуванням
@@ -1877,7 +1890,7 @@ function buildResultRowCore(code, name, newPrice, base, noCode, listPrice, disco
     code, name, origName, newPrice, listPrice, discountPct, surchargePct,
     newOpt, newRetail, currency: base.currency,
     basePrice: base.price, pct,
-    status:'ok', noCode:false,
+    status:'ok', noCode:false, qty: base.qty>0 ? base.qty : 0,
     aiCandidates:null, aiChecked:false,
     defaultMarkup: !(hasOptMarkup && hasRetailMarkup),
   };
@@ -1938,7 +1951,7 @@ function findReplacementPairs(){
   const ignored = profile.ignoredNames || {};
   const byCode = new Map(); // наш код -> рядки прайсу, що вже зіставлені з ним
   rows.forEach(r=>{
-    if(r.status!=='ok') return;
+    if(r.status!=='ok' || r.baseDup) return;
     if(!byCode.has(r.code)) byCode.set(r.code, []);
     byCode.get(r.code).push(r);
   });
@@ -1986,7 +1999,7 @@ function mergeReplacement(pair){
 function applyReplacements(){
   let auto = 0;
   // 1) раніше підтверджена заміна: новий рядок уже зіставлений з пам'яті, старий червоний — зливаємо в один
-  state.results.filter(r=>r.status==='ok' && r.avail==='+' && (r.matchedBySupplierMemory || r.matchedByCodeInName)).forEach(newRow=>{
+  state.results.filter(r=>r.status==='ok' && !r.baseDup && r.avail==='+' && (r.matchedBySupplierMemory || r.matchedByCodeInName)).forEach(newRow=>{
     const s = splitPack(newRow.origName);
     const reds = state.results.filter(r=>r!==newRow && r.status==='ok' && r.code===newRow.code && r.avail==='-');
     if(reds.length!==1) return;
@@ -2011,12 +2024,14 @@ function applyReplacements(){
 }
 
 function refreshReplacements(){
+  revertStock();
   restoreDropped();
   if(state.currentSupplierProfile && state.currentSupplierProfile.findReplacement){
     state.results.forEach(r=>{ delete r.replOptions; });
     applyReplacements();
   }
   applyCodeRules();
+  applyStock();
 }
 
 function acceptReplacement(idx, code){
@@ -2060,10 +2075,39 @@ function cancelReplacement(idx){
    «+» і «−»: лишаємо «+». Лише «−»: лишаємо один з найвищою ціною.
    Кілька «+»: лишаємо всі й попереджаємо.
    ============================================================ */
+/* ============================================================
+   ЗАЛИШОК У НАШІЙ БАЗІ ТА ДУБЛІ КОДІВ У БАЗІ
+   ============================================================ */
+let _baseDupCache = {list:null, map:null};
+function baseDupMap(){
+  if(_baseDupCache.list !== state.baseList){
+    const m = new Map();
+    state.baseList.forEach(i=>{ if(!m.has(i.code)) m.set(i.code, []); m.get(i.code).push(i); });
+    m.forEach((v,k)=>{ if(v.length<2) m.delete(k); });
+    _baseDupCache = {list:state.baseList, map:m};
+  }
+  return _baseDupCache.map;
+}
+function baseHasQty(){ return state.baseList.some(i=>i.qty!==undefined); }
+function stockActive(){ return state.results.some(r=>r.avail==='+' || r.avail==='-'); }
+function supplierAvail(r){ return r.fromStock ? (r.availSupplier||'') : (r.avail||''); }
+function revertStock(){
+  state.results.forEach(r=>{ if(r.fromStock){ r.avail = r.availSupplier; r.fromStock = false; } });
+}
+function applyStock(){
+  // є залишок у нашій базі — завжди «+», незалежно від постачальника. Ціна лишається з прайсу.
+  let n = 0;
+  if(!stockActive()) return n;
+  state.results.forEach(r=>{
+    if(r.status==='ok' && r.qty>0 && r.avail!=='+'){ r.availSupplier = r.avail; r.avail = '+'; r.fromStock = true; n++; }
+  });
+  return n;
+}
+
 function rowsByCode(){
   const m = new Map();
   state.results.forEach(r=>{
-    if(r.status!=='ok' || (r.avail!=='+' && r.avail!=='-')) return;
+    if(r.status!=='ok' || r.baseDup || (r.avail!=='+' && r.avail!=='-')) return;
     if(!m.has(r.code)) m.set(r.code, []);
     m.get(r.code).push(r);
   });
@@ -2107,9 +2151,15 @@ function droppedNote(r, byCode){
 }
 function renderDupWarning(dups){
   const el = document.getElementById('dupWarn');
-  el.style.display = dups.size ? 'block' : 'none';
-  el.innerHTML = dups.size ? '<b>⚠ Увага: два «+» на один код — перевірте ('+dups.size+')</b>' + Array.from(dups, ([code, rows])=>
-    '<div>'+escapeHtml(code)+': '+rows.map(r=>escapeHtml(r.supplierCode||'без коду')+' — '+fmtPrice(r.listPrice)).join(' · ')+'</div>').join('') : '';
+  const bd = new Map();
+  state.results.forEach(r=>{ if(r.baseDup){ if(!bd.has(r.code)) bd.set(r.code, []); bd.get(r.code).push(r); } });
+  let html = '';
+  if(dups.size) html += '<b>⚠ Увага: два «+» на один код — перевірте ('+dups.size+')</b>' + Array.from(dups, ([code, rows])=>
+    '<div>'+escapeHtml(code)+': '+rows.map(r=>escapeHtml(r.supplierCode||'без коду')+' — '+fmtPrice(r.listPrice)).join(' · ')+'</div>').join('');
+  if(bd.size) html += '<div style="'+(html?'margin-top:8px;':'')+'"><b>⚠ Один код двічі в нашій базі — перевірте ('+bd.size+')</b></div>' + Array.from(bd, ([code, rows])=>
+    '<div>'+escapeHtml(code)+': '+rows.map(r=>escapeHtml(r.name)+' (к-сть '+r.qty+')').join(' · ')+'</div>').join('');
+  el.style.display = html ? 'block' : 'none';
+  el.innerHTML = html;
 }
 
 function matchesResultSearch(r, terms){
@@ -2240,6 +2290,11 @@ function renderResults(){
       tr.className = 'row-danger';
       statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;color:var(--danger);font-weight:600;">⚠ 2 плюси на один код</div>';
     }
+    if(r.baseDup){
+      tr.className = 'row-danger';
+      statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;color:var(--danger);font-weight:600;">⚠ код двічі в базі</div>';
+    }
+    if(r.fromStock) statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;">«+» за нашим залишком: '+escapeHtml(String(r.qty))+(r.availSupplier==='-'?' (у постачальника немає)':'')+'</div>';
     const note = droppedNote(r, droppedByCode);
     if(note) statusHtml += '<div class="cand" style="margin-top:3px;white-space:normal;">'+escapeHtml(note)+'</div>';
 
@@ -2475,7 +2530,7 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
   if(dups.size && !confirm(`Увага: є коди з двома «+» (${dups.size}): ${Array.from(dups.keys()).slice(0,10).join(', ')}${dups.size>10?'…':''}.\nВсе одно вивантажити?`)) return;
   const found = state.results.filter(r=>r.status==='ok');
   // спірні позиції (2 «+» на один код) — на самому верху файлу, поруч одна з одною
-  const dupTop = Array.from(dups.values()).flat();
+  const dupTop = [...Array.from(dups.values()).flat(), ...found.filter(r=>r.baseDup)];
   found.splice(0, found.length, ...dupTop, ...found.filter(r=>!dupTop.includes(r)));
   const notFound = state.results.filter(r=>r.status!=='ok');
 
@@ -2505,7 +2560,7 @@ document.getElementById('exportBtn').addEventListener('click', ()=>{
       '% зміни': r.pct!==null? Math.round(r.pct*100)/100 : '',
       'Статус': 'Знайдено',
       'Код постачальника (заміна)': r.repl ? (r.supplierCode||'') : '',
-      'Увага': (r.avail==='+' && dups.has(r.code)) ? '2 плюси на один код' : '',
+      'Увага': (()=>{ const a=[]; if(r.avail==='+' && dups.has(r.code)) a.push('2 плюси на один код'); if(r.baseDup) a.push('код двічі в базі'); if(r.fromStock) a.push('«+» за нашим залишком: '+r.qty+(r.availSupplier==='-'?', у постачальника немає':'')); return a.join('; '); })(),
     };});
     const ws = XLSX.utils.json_to_sheet(rows);
     ws['!cols'] = [{wch:16},{wch:50},{wch:12},{wch:10},{wch:16},{wch:14},{wch:12},{wch:12},{wch:14},{wch:16},{wch:11},{wch:9},{wch:10},{wch:22},{wch:26},{wch:22}];
@@ -2638,7 +2693,7 @@ function applyMatchDecision(idx, candidates){
     rebuilt.status = 'ok';
     rebuilt.matchedByName = true;
     rebuilt.matchScore = top.score;
-    rebuilt.avail = r.avail || '';
+    rebuilt.avail = supplierAvail(r);
     rebuilt.supplierCode = r.supplierCode;
     state.results[idx] = rebuilt;
     return 'auto';
@@ -2693,7 +2748,7 @@ function forgetMatchForRow(idx){
   forgetSupplierMatch(origName, {blacklist:true});
   const ownCode = r.supplierCode!==undefined ? r.supplierCode : r.code;
   const cleared = buildResultRow(ownCode, origName, r.newPrice, null, !ownCode, r.listPrice, r.discountPct, r.surchargePct, origName);
-  cleared.avail = r.avail || '';
+  cleared.avail = supplierAvail(r);
   cleared.supplierCode = ownCode;
   state.results[idx] = cleared;
   refreshReplacements();
@@ -2730,7 +2785,7 @@ function acceptCandidate(idx, code){
   rebuilt.status = 'ok';
   rebuilt.matchedByName = true;
   rebuilt.matchScore = cand.score;
-  rebuilt.avail = r.avail || '';
+  rebuilt.avail = supplierAvail(r);
   rebuilt.supplierCode = r.supplierCode;
   state.results[idx] = rebuilt;
   rememberSupplierMatch(origName, cand.item.code);
@@ -2824,7 +2879,7 @@ function selectManualItem(code){
   rebuilt.status = 'ok';
   rebuilt.matchedByName = false;
   rebuilt.matchedManually = true;
-  rebuilt.avail = r.avail || '';
+  rebuilt.avail = supplierAvail(r);
   rebuilt.supplierCode = r.supplierCode;
   state.results[idx] = rebuilt;
   rememberSupplierMatch(origName, item.code);
